@@ -61,7 +61,7 @@ details summary{cursor:pointer;color:var(--mute);font-size:14px;margin-top:14px;
 <main>
 <section class="card" id="pairCard">
   <h2>Pair your devices</h2>
-  <p class="mute">Open this page on both devices on the same Wi-Fi.</p>
+  <p class="mute">Open this page on both devices on the same Wi-Fi. Allow camera access when asked: besides scanning, it lets the browser use the device's real Wi-Fi address. The camera turns off once you're connected.</p>
   <ol class="steps">
     <li><b>Mac:</b> press <i>Show pairing code</i>.</li>
     <li><b>Android:</b> scan that QR with the phone camera, or press <i>Scan a code</i> here.</li>
@@ -74,6 +74,7 @@ details summary{cursor:pointer;color:var(--mute);font-size:14px;margin-top:14px;
         <button id="bScan">Scan a code</button>
       </div>
       <p class="warn" id="err" hidden></p>
+      <p class="mute" id="diag" style="font-size:14px;margin:10px 0 0"></p>
       <details>
         <summary>No camera? Paste the code by hand</summary>
         <p class="mute" style="margin:8px 0">Press <i>Copy code</i> under the QR on one device and paste it here on the other device, for example through a notes app.</p>
@@ -12572,11 +12573,12 @@ function fail(msg){ const e = $('err'); e.textContent = msg; e.hidden = !msg; }
 function newPc(){
   if (pc) pc.close();
   pc = new RTCPeerConnection({ iceServers: $('stun').checked ? [{ urls: 'stun:stun.l.google.com:19302' }] : [] });
+  pc.oniceconnectionstatechange = () => report(null);
   pc.onconnectionstatechange = () => {
     const s = pc.connectionState;
-    if (s === 'connected') status('Connected', 'on');
+    if (s === 'connected') { status('Connected', 'on'); clearTimeout(dog); fail(''); }
     else if (s === 'connecting') status('Connecting…', 'wait');
-    else if (s === 'failed') { status('Connection failed'); fail('Could not connect. Check that both devices are on the same Wi-Fi (guest networks often block this), then try again with "Use a public STUN server" ticked.'); }
+    else if (s === 'failed') { status('Connection failed'); watchdog(0); }
     else if (s === 'disconnected' || s === 'closed') status('Disconnected');
   };
   pc.ondatachannel = e => wire(e.channel);
@@ -12594,9 +12596,12 @@ function showQr(text, label, reply){
 }
 
 $('bOffer').onclick = async () => {
-  fail(''); stopScan(); status('Preparing…', 'wait');
+  fail(''); stopScan(); status('Allow camera access…', 'wait');
+  await getCam();
+  status('Preparing…', 'wait');
   newPc(); wire(pc.createDataChannel('beam', { ordered: true }));
   await pc.setLocalDescription(await pc.createOffer()); await gathered(pc);
+  report('This Mac', pc.localDescription.sdp);
   const code = await pack({ t: 'o', s: slim(pc.localDescription.sdp) });
   showQr(codeUrl(code), 'Scan this with your Android phone', true);
   status('Waiting for the other device', 'wait');
@@ -12607,29 +12612,66 @@ async function useCode(code){
   let msg; try { msg = await unpack(code); } catch { return fail('That code was not recognised. Try scanning again.'); }
   try {
     if (msg.t === 'o') {
+      status('Allow camera access…', 'wait'); await getCam();
+      remote = summary(msg.s);
       newPc(); await pc.setRemoteDescription({ type: 'offer', sdp: msg.s });
       await pc.setLocalDescription(await pc.createAnswer()); await gathered(pc);
+      report('This phone', pc.localDescription.sdp);
       const code2 = await pack({ t: 'a', s: slim(pc.localDescription.sdp) });
       showQr(code2, 'Now scan this with the Mac: press "Scan reply" there and show it this screen', false);
-      status('Waiting for the Mac to scan', 'wait');
+      status('Waiting for the Mac to scan', 'wait'); watchdog(45000);
       history.replaceState(null, '', location.pathname);
     } else if (msg.t === 'a') {
       if (!pc || pc.signalingState !== 'have-local-offer') return fail('Press "Show pairing code" on this device first.');
+      remote = summary(msg.s); report(null);
       await pc.setRemoteDescription({ type: 'answer', sdp: msg.s });
-      status('Connecting…', 'wait');
+      status('Connecting…', 'wait'); watchdog(12000);
     }
   } catch (e) { fail('Pairing failed: ' + e.message); }
 }
 $('bPaste').onclick = () => useCode($('paste').value);
 $('bCopy').onclick = async () => { try { await navigator.clipboard.writeText(myCode); $('bCopy').textContent = 'Copied'; setTimeout(() => $('bCopy').textContent = 'Copy code', 1500); } catch { fail('Copy was blocked. Select the code by hand instead.'); } };
 
+/* ---------- camera + network diagnostics ----------
+   Browsers hide a page's real LAN address behind a random ".local" name unless the page has
+   camera or microphone access. Many routers block the lookups those names need, so we hold
+   the camera open during pairing to get real LAN addresses, then release it once connected. */
+let cam = null, remote = null, mine = null, mineLabel = '', dog = null;
+async function getCam(){
+  if (cam && cam.active) return cam;
+  try { cam = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } }); } catch { cam = null; }
+  return cam;
+}
+function releaseCam(){ if (cam) cam.getTracks().forEach(t => t.stop()); cam = null; }
+function summary(sdp){
+  const s = { ip: 0, mdns: 0, stun: 0 };
+  for (const l of sdp.split(/\r?\n/)) { const m = l.match(/^a=candidate:\S+ \d+ \S+ \d+ (\S+) \d+ typ (\w+)/i); if (!m) continue;
+    if (m[2] === 'host') m[1].endsWith('.local') ? s.mdns++ : s.ip++; else s.stun++; }
+  return s;
+}
+const desc = s => !s ? '' : s.ip ? 'LAN address found' : s.mdns ? 'hidden .local address only' : s.stun ? 'STUN address only' : 'no addresses';
+function report(label, sdp){
+  if (label) { mine = summary(sdp); mineLabel = label; }
+  $('diag').textContent = [mine && `${mineLabel}: ${desc(mine)}`, remote && `Other device: ${desc(remote)}`, pc && `Link: ${pc.iceConnectionState}`].filter(Boolean).join(' · ');
+}
+function watchdog(ms){
+  clearTimeout(dog);
+  dog = setTimeout(() => {
+    if (pc && pc.connectionState === 'connected') return;
+    const hidden = (mine && !mine.ip) || (remote && !remote.ip);
+    fail(hidden
+      ? 'One device only shared a hidden .local address. Allow camera access on BOTH devices (it lets the browser use the real Wi-Fi address), then press "Show pairing code" again.'
+      : 'Both devices found their Wi-Fi addresses but cannot reach each other. Your router is probably isolating devices (common on guest or office Wi-Fi). Easiest fix: turn on the Android hotspot, join it from the Mac, and pair again.');
+  }, ms);
+}
+
 /* ---------- QR scanning: BarcodeDetector when present, jsQR otherwise ---------- */
-let stream = null, scanning = false;
-function stopScan(){ scanning = false; if (stream) stream.getTracks().forEach(t => t.stop()); stream = null; $('scanbox').style.display = 'none'; }
+let scanning = false;
+function stopScan(){ scanning = false; $('scanbox').style.display = 'none'; }
 async function startScan(){
   fail(''); stopScan();
-  try { stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } }); }
-  catch { return fail(location.protocol === 'https:' || location.hostname === 'localhost' ? 'Camera permission was refused. Allow it, or paste the code by hand below.' : 'The camera only works when this page is served over HTTPS. Paste the code by hand below instead.'); }
+  const stream = await getCam();
+  if (!stream) return fail(location.protocol === 'https:' || location.hostname === 'localhost' ? 'Camera permission was refused. Allow it, or paste the code by hand below.' : 'The camera only works when this page is served over HTTPS. Paste the code by hand below instead.');
   const v = $('vid'); v.srcObject = stream; await v.play(); $('scanbox').style.display = 'block'; scanning = true;
   const det = 'BarcodeDetector' in window ? new BarcodeDetector({ formats: ['qr_code'] }) : null;
   const cv = document.createElement('canvas'), cx = cv.getContext('2d', { willReadFrequently: true });
@@ -12668,7 +12710,7 @@ async function keepAwake(on){ try { if (on && !wake && navigator.wakeLock) wake 
 let inbox = null;
 function wire(ch){
   dc = ch; dc.binaryType = 'arraybuffer'; dc.bufferedAmountLowThreshold = LOW;
-  dc.onopen = () => { status('Connected', 'on'); stopScan(); $('qrbox').style.display = 'none'; $('pairCard').querySelector('.mute').textContent = 'Paired. Keep both pages open while files transfer.'; pump(); };
+  dc.onopen = () => { status('Connected', 'on'); stopScan(); releaseCam(); clearTimeout(dog); $('qrbox').style.display = 'none'; $('pairCard').querySelector('.mute').textContent = 'Paired. Keep both pages open while files transfer.'; pump(); };
   dc.onclose = () => status('Disconnected');
   dc.onmessage = e => {
     if (typeof e.data === 'string') {
