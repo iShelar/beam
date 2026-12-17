@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Beam: local file sharing</title>
-<meta name="description" content="Send files between an Android phone and a Mac over your own Wi-Fi, straight from the browser. Pair by scanning a QR code; files go device to device and never touch a server.">
+<meta name="description" content="Send files between a phone (Android or iPhone) and a Mac over your own Wi-Fi, straight from the browser. Pair by scanning a QR code; files go device to device and never touch a server.">
 <style>
 :root{color-scheme:light dark;--bg:light-dark(#f4f6fb,#0a1530);--panel:light-dark(#fff,#13214a);--ink:light-dark(#0b1f4b,#eef2ff);--mute:light-dark(#53618a,#9fb0dc);--line:light-dark(#d9dfee,#24356b);--acc:#e0115f;--ok:#1c9b62;--band:#0b1f4b}
 *{box-sizing:border-box;min-width:0}
@@ -33,7 +33,7 @@ header p{margin:6px 0 0;color:#c8d3f5;max-width:60ch}
 </style>
 <header><div class="in">
   <svg class="beam" viewBox="0 0 86 56" aria-hidden="true"><rect x="2" y="10" width="20" height="36" rx="4" fill="none" stroke="#fff" stroke-width="3"/><rect x="50" y="8" width="34" height="24" rx="3" fill="none" stroke="#fff" stroke-width="3"/><path d="M46 44h42" stroke="#fff" stroke-width="3"/><path d="M26 28h20" stroke="#e0115f" stroke-width="4" stroke-dasharray="4 4"/></svg>
-  <div><h1>Beam</h1><p>Android ⇄ Mac file sharing over your own Wi-Fi. Files go device to device through WebRTC, and nothing is uploaded anywhere.</p></div>
+  <div><h1>Beam</h1><p>Phone ⇄ Mac file sharing over your own Wi-Fi. Files go device to device through WebRTC, and nothing is uploaded anywhere.</p></div>
   <div id="status" role="status"><span id="dot"></span><span id="stxt">Not connected</span></div>
 </div></header>
 
@@ -129,6 +129,11 @@ details summary{cursor:pointer;color:var(--mute);font-size:14px;margin-top:14px;
       <input type="file" id="pick" multiple hidden>
     </div>
   </div>
+  <div class="row" style="margin-top:14px">
+    <button id="bSpeed" disabled>Test connection speed</button>
+    <span class="mute" id="speedOut" style="margin:0;font-size:14px">Sends 32 MB from memory to measure the raw link, with no file reading.</span>
+  </div>
+  <p class="mute" id="iosTip" hidden style="font-size:14px;margin:14px 0 0;padding:12px 14px;border-radius:12px;background:var(--bg)"><b>iPhone tip:</b> picking a video from Photos can take a while. iOS first downloads the original from iCloud if needed, and may convert it to a more compatible format before Safari gets the file. To skip the conversion, look for an <i>Options</i> menu in the picker (behind the <i>•••</i> button) and choose the original or "Current" format if it's offered. For very large videos it's quickest to save the video to the Files app first and pick it with <i>Choose File</i>.</p>
   <div id="list"></div>
 </section>
 
@@ -12620,7 +12625,8 @@ async function findRoute(){
     if (!pair) st.forEach(r => { if (r.type === 'candidate-pair' && r.state === 'succeeded' && (r.nominated || r.selected)) pair = pair || r; });
     if (!pair) return;
     const types = [st.get(pair.localCandidateId)?.candidateType, st.get(pair.remoteCandidateId)?.candidateType];
-    route = types.includes('relay') ? 'relayed (slow)' : types.every(t => t === 'host' || t === 'prflx') ? 'direct over Wi-Fi' : 'through the router (slower)';
+    const rtt = pair.currentRoundTripTime != null ? ` · round trip ${Math.round(pair.currentRoundTripTime * 1000)} ms` : '';
+    route = (types.includes('relay') ? 'relayed (slow)' : types.every(t => t === 'host' || t === 'prflx') ? 'direct over Wi-Fi' : 'through the router (slower)') + ` (${types.join(' ↔ ')})` + rtt;
     report(null);
     if (route.startsWith('through')) fail('Connected, but the traffic goes through your router instead of straight across the Wi-Fi, which is slower. Allow camera access on the phone and pair again to get the direct route.');
   } catch {}
@@ -12632,7 +12638,7 @@ function watchdog(ms){
     const hidden = (mine && !mine.ip) || (remote && !remote.ip);
     fail(hidden
       ? 'One device only shared a hidden .local address. Allow camera access on the phone, then pair again.'
-      : 'The devices cannot reach each other. Check they are on the same Wi-Fi. Guest and office Wi-Fi often keep devices apart: if so, turn on the Android hotspot, join it from the Mac, and pair again.');
+      : 'The devices cannot reach each other. Check they are on the same Wi-Fi. Guest and office Wi-Fi often keep devices apart: if so, turn on the phone’s hotspot (Personal Hotspot on iPhone), join it from the Mac, and pair again.');
   }, ms);
 }
 function hookPc(p){
@@ -12793,19 +12799,23 @@ function prog(id, done, total, t0, extra){
 let wake = null;
 async function keepAwake(on){ try { if (on && !wake && navigator.wakeLock) wake = await navigator.wakeLock.request('screen'); else if (!on && wake) { await wake.release(); wake = null; } } catch {} }
 
-let inbox = null, lastPaint = 0;
+let inbox = null, lastPaint = 0, probe = null, probeDone = null;
 function opened(){
   status('Connected', 'on'); stopScan(); hideQr(); releaseCam(); clearTimeout(dog); fail('');
   $('pairNote').textContent = 'Paired. Keep both pages open while files transfer.';
+  $('bSpeed').disabled = false;
   pump();
 }
 function wire(ch){
   dc = ch; dc.binaryType = 'arraybuffer'; dc.bufferedAmountLowThreshold = LOW;
   dc.onopen = opened;
-  dc.onclose = () => status('Disconnected');
+  dc.onclose = () => { status('Disconnected'); $('bSpeed').disabled = true; };
   dc.onmessage = e => {
     if (typeof e.data === 'string') {
       const m = JSON.parse(e.data);
+      if (m.type === 'probe') { probe = { got: 0, t0: performance.now() }; return; }
+      if (m.type === 'probe-end') { const ms = performance.now() - probe.t0; dc.send(JSON.stringify({ type: 'probe-result', bytes: probe.got, ms })); probe = null; return; }
+      if (m.type === 'probe-result') { probeDone && probeDone(m); return; }
       if (m.type === 'meta') { inbox = { ...m, parts: [], got: 0, crc: new Crc(), t0: performance.now() }; row(m.id, 'in', m.name, m.size); keepAwake(true); }
       else if (m.type === 'end' && inbox) {
         const f = inbox; inbox = null; keepAwake(false);
@@ -12815,6 +12825,7 @@ function wire(ch){
         r.querySelector('.act').innerHTML = `<a class="btn" href="${url}" download="${esc(f.name)}">Save</a>`;
         prog(f.id, f.size, f.size, f.t0, `${human(f.size)} in ${((performance.now() - f.t0) / 1000).toFixed(1)} s · ` + (W && m.crc ? (good ? `<span class="ok">verified, CRC-32 ${f.crc.hex}</span>` : `<span class="bad">checksum mismatch: send it again</span>`) : 'received'));
       }
+    } else if (probe) { probe.got += e.data.byteLength;
     } else if (inbox) {
       inbox.parts.push(e.data); inbox.got += e.data.byteLength; inbox.crc.push(e.data);
       const now = performance.now(); if (now - lastPaint > 200) { lastPaint = now; prog(inbox.id, inbox.got, inbox.size, inbox.t0); }
@@ -12839,8 +12850,11 @@ async function pump(){
       const { id, f } = queue.shift(), crc = new Crc(), t0 = performance.now();
       dc.send(JSON.stringify({ type: 'meta', id, name: f.name, size: f.size, mime: f.type }));
       let off = 0, painted = 0;
+      const BLOCK = 8 * 1024 * 1024, read = at => at < f.size ? f.slice(at, at + BLOCK).arrayBuffer() : null;
+      let next = read(0);
       while (off < f.size) {
-        const block = await f.slice(off, off + 8 * 1024 * 1024).arrayBuffer();
+        const block = await next;
+        next = read(off + block.byteLength);   // read the next block while this one sends
         for (let o = 0; o < block.byteLength; o += max) {
           const piece = block.slice(o, o + max); crc.push(piece);
           if (dc.bufferedAmount > HIGH) await drained();
@@ -12863,6 +12877,26 @@ drop.ondragover = e => { e.preventDefault(); drop.classList.add('over'); };
 drop.ondragleave = () => drop.classList.remove('over');
 drop.ondrop = e => { e.preventDefault(); drop.classList.remove('over'); enqueue([...e.dataTransfer.files]); };
 
+$('bSpeed').onclick = async () => {
+  if (!dc || dc.readyState !== 'open' || busy) return;
+  busy = true; $('bSpeed').disabled = true; $('speedOut').textContent = 'Testing…';
+  const max = Math.max(16384, Math.min(256 * 1024, pc?.sctp?.maxMessageSize || 65536));
+  const piece = new Uint8Array(max); crypto.getRandomValues(piece.subarray(0, 65536));
+  const total = 32 * 1024 * 1024;
+  try {
+    const result = new Promise(r => probeDone = r);
+    dc.send(JSON.stringify({ type: 'probe' }));
+    for (let sent = 0; sent < total; sent += max) { if (dc.bufferedAmount > HIGH) await drained(); dc.send(piece); }
+    await drained(); dc.send(JSON.stringify({ type: 'probe-end' }));
+    const m = await Promise.race([result, new Promise((_, no) => setTimeout(() => no(new Error('no answer')), 120000))]);
+    const rate = m.bytes / (m.ms / 1000);
+    await findRoute();
+    $('speedOut').innerHTML = `<b>${human(rate)}/s</b> raw link speed · ${esc(route || 'route unknown')} · ${max / 1024} KB messages`;
+  } catch (e) { $('speedOut').textContent = 'Speed test failed: ' + e.message; }
+  probeDone = null; busy = false; $('bSpeed').disabled = false; pump();
+};
+
+if (/iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)) $('iosTip').hidden = false;
 if (!window.RTCPeerConnection) fail('This browser does not support WebRTC. Use Chrome, Safari, Edge or Firefox.');
 const hp = location.hash.match(/p=([A-Za-z0-9]{6})/), ho = location.hash.match(/beam=([\w-]+)/);
 if (hp) { $('joinCode').value = pretty(hp[1].toUpperCase()); join(hp[1]); }
