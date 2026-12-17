@@ -12,18 +12,24 @@ Any static HTTPS host works. With GitHub Pages:
 The page only serves files. Pairing and transfer happen in the two browsers.
 
 ## How it works
-- **Pairing:** the Mac creates a WebRTC offer. The page deflates it and shows it as a QR code
-  that holds a link. The phone opens the link, and the answer goes back as a second QR that the
-  Mac's webcam scans. If there's no camera, you can paste the codes by hand.
-- **Local only:** no ICE servers are used by default, so only LAN (mDNS) addresses are tried.
-  The optional STUN toggle helps on networks that block mDNS. File data still goes peer to peer.
-- **Transfer:** a reliable, ordered RTCDataChannel sends 64 KB chunks, with backpressure based
-  on `bufferedAmount`. A screen wake lock keeps Android from sleeping during a transfer.
+- **Pairing (one scan):** the Mac presses *Show code* and gets a 6-character code and a QR.
+  The phone either scans the QR or types the code. The free public PeerJS broker
+  (0.peerjs.com) passes along the first WebRTC hello only. Once the devices connect, both
+  leave the broker and the code stops working.
+- **Offline pairing (two scans):** with no internet, the devices swap the deflated WebRTC
+  offer and answer as QR codes in both directions.
+- **Direct route:** browsers hide a page's LAN IP behind a `.local` name unless the page has
+  camera access, and many routers block those lookups. The phone holds camera permission while
+  pairing so the browser shares its real LAN IP. The page shows the route it ended up on
+  ("direct over Wi-Fi" or "through the router").
+- **Transfer:** a reliable, ordered RTCDataChannel sends messages of up to 256 KB (whatever the
+  other side accepts), with an 8 MB send buffer. A screen wake lock keeps Android awake.
 - **WebAssembly:** `crc32.wat` is compiled to a 237-byte module that's embedded in the page.
   The sender and the receiver each compute CRC-32 over every byte, and the receiver marks the
   file "verified" only when the two values match.
 
 To rebuild the wasm: `npx wat2wasm crc32.wat`, then base64 it into `WASM_B64`.
+To test with your own broker: run `npx peer --port 9000` and open `?broker=HOST:9000`.
 
 ## Limits
 - Both devices must be on the same network. Guest Wi-Fi with client isolation will block it.
