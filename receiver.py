@@ -84,6 +84,9 @@ PHONE_PAGE = """<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta
 <p class="mute">Files are saved in the Mac's Beam folder in Downloads.</p>
 <label class="btn" for="pick">Choose files</label><input type="file" id="pick" multiple hidden>
 <div id="list"></div></section>
+<section class="card"><h2>Test the Wi-Fi</h2>
+<p class="mute">Sends 32 MB from memory each way, with no files involved, so it measures only the Wi-Fi link between this phone and the Mac.</p>
+<button id="bSpeed">Test Wi-Fi speed</button><p id="speedOut" class="mute" style="margin:10px 0 0"></p></section>
 <section class="card"><h2>Get from the Mac</h2><p class="mute">Files placed in the Mac's <i>To phone</i> folder.</p><div id="out">%(outbox)s</div></section>
 </main>
 <script>
@@ -93,6 +96,20 @@ const human = n => n < 1048576 ? (n/1024).toFixed(1) + ' KB' : n < 1073741824 ? 
 const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const queue = []; let busy = false;
 document.getElementById('pick').onchange = e => { for (const f of e.target.files) queue.push(f); e.target.value = ''; next(); };
+document.getElementById('bSpeed').onclick = async () => {
+  const out = document.getElementById('speedOut'), n = 32 * 1048576, body = new Uint8Array(n);
+  out.textContent = 'Testing upload…';
+  try {
+    let t0 = performance.now(); const r1 = await fetch('/sink?t=' + T, { method: 'PUT', body }); if (!r1.ok) throw new Error(r1.status);
+    const up = n / ((performance.now() - t0) / 1000);
+    out.textContent = 'Upload ' + human(up) + '/s · testing download…';
+    t0 = performance.now(); const r2 = await fetch('/source?t=' + T + '&n=' + n); await r2.arrayBuffer();
+    const down = n / ((performance.now() - t0) / 1000);
+    out.innerHTML = '<b>Upload ' + human(up) + '/s · Download ' + human(down) + '/s</b>' +
+      (up < 5 * 1048576 ? '<br>That is slow for Wi-Fi, so the network is the bottleneck, not Beam. See the tips on the Beam page.' : '<br>The Wi-Fi is healthy.');
+    fetch('/report?t=' + T + '&up=' + Math.round(up) + '&down=' + Math.round(down));
+  } catch (e) { out.textContent = 'Test failed: ' + e.message; }
+};
 function next(){
   if (busy || !queue.length) return; busy = true;
   const f = queue.shift(), d = document.createElement('div'); d.className = 'f';
@@ -187,6 +204,22 @@ class H(BaseHTTPRequestHandler):
             with lock:
                 files = [{"name": n, "size": human(s), "secs": f"{t:.1f}", "rate": human(s / max(t, 0.001))} for n, s, t, c in reversed(received)]
             return self.send(200, json.dumps({"files": files}), "application/json")
+        if u.path == "/source":
+            n = min(int(q.get("n", ["0"])[0] or 0), 1 << 30)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(n))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            block = bytes(1 << 20)
+            while n > 0:
+                self.wfile.write(block[:min(n, len(block))])
+                n -= len(block)
+            return
+        if u.path == "/report":
+            up, down = int(q.get("up", ["0"])[0]), int(q.get("down", ["0"])[0])
+            print(f"  Wi-Fi test from phone: upload {human(up)}/s, download {human(down)}/s", flush=True)
+            return self.send(204, b"", "text/plain")
         if u.path.startswith("/get/"):
             name = os.path.basename(urllib.parse.unquote(u.path[5:]))
             path = os.path.join(OUTBOX, name)
@@ -207,6 +240,14 @@ class H(BaseHTTPRequestHandler):
     def do_PUT(self):
         u = urllib.parse.urlparse(self.path)
         q = urllib.parse.parse_qs(u.query)
+        if u.path == "/sink" and self.authed(q):
+            length, got, t0 = int(self.headers.get("Content-Length") or 0), 0, time.time()
+            while got < length:
+                chunk = self.rfile.read(min(4 << 20, length - got))
+                if not chunk:
+                    break
+                got += len(chunk)
+            return self.send(200, json.dumps({"bytes": got, "secs": time.time() - t0}), "application/json")
         if u.path != "/up" or not self.authed(q):
             return self.send(403, "Not allowed", "text/plain")
         length = int(self.headers.get("Content-Length") or 0)
