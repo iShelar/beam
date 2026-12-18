@@ -3,6 +3,16 @@
 Open `index.html` on both devices. Files go straight between them over your Wi-Fi with
 WebRTC. There is no server, no account and no upload.
 
+## Fast mode (iPhone, big files)
+Safari on iPhone limits WebRTC data to under about 1 MB/s. For full Wi-Fi speed, run the
+receiver on the Mac and scan its QR code with the phone:
+
+    curl -fsSL https://ishelar.github.io/beam/receiver.py -o ~/beam_receiver.py && python3 ~/beam_receiver.py
+
+Uploads go over plain HTTP on your LAN, protected by a random token in the link. Files land in
+`~/Downloads/Beam`, and anything in `~/Downloads/Beam/To phone` can be downloaded on the phone.
+Only the Python standard library is used.
+
 ## Host it (camera scanning needs HTTPS)
 Any static HTTPS host works. With GitHub Pages:
 1. Create a repo and add `index.html`.

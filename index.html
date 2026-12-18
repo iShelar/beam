@@ -133,8 +133,29 @@ details summary{cursor:pointer;color:var(--mute);font-size:14px;margin-top:14px;
     <button id="bSpeed" disabled>Test connection speed</button>
     <span class="mute" id="speedOut" style="margin:0;font-size:14px">Sends 32 MB from memory to measure the raw link, with no file reading.</span>
   </div>
-  <p class="mute" id="iosTip" hidden style="font-size:14px;margin:14px 0 0;padding:12px 14px;border-radius:12px;background:var(--bg)"><b>iPhone tip:</b> picking a video from Photos can take a while. iOS first downloads the original from iCloud if needed, and may convert it to a more compatible format before Safari gets the file. To skip the conversion, look for an <i>Options</i> menu in the picker (behind the <i>•••</i> button) and choose the original or "Current" format if it's offered. For very large videos it's quickest to save the video to the Files app first and pick it with <i>Choose File</i>.</p>
+  <p class="mute" id="iosTip" hidden style="font-size:14px;margin:14px 0 0;padding:12px 14px;border-radius:12px;background:var(--bg)"><b>iPhone tip:</b> picking a video from Photos can take a while. iOS first downloads the original from iCloud if needed, and may convert it to a more compatible format before Safari gets the file. To skip the conversion, look for an <i>Options</i> menu in the picker (behind the <i>•••</i> button) and choose the original or "Current" format if it's offered. For very large videos it's quickest to save the video to the Files app first and pick it with <i>Choose File</i>. For big videos, <a href="#fast">fast mode</a> is much quicker.</p>
   <div id="list"></div>
+</section>
+
+<style>
+#fast{border-color:var(--acc)}
+#fast pre{background:var(--bg);border:1px solid var(--line);border-radius:12px;padding:14px;font:14px/1.5 ui-monospace,Menlo,monospace;white-space:pre-wrap;word-break:break-all;margin:12px 0}
+#fast ol{margin:0;padding-left:22px}#fast li{margin:6px 0}
+</style>
+<section class="card" id="fast">
+  <h2>Fast mode for iPhone and big videos</h2>
+  <p class="mute">Safari on iPhone limits WebRTC to well under 1 MB/s, however the transfer is split. Fast mode skips WebRTC: a small receiver runs on the Mac, and the phone uploads to it with plain HTTP at full Wi-Fi speed, usually 10–40 MB/s. The phone needs nothing installed.</p>
+  <ol>
+    <li>On the Mac, open <b>Terminal</b> and run:</li>
+  </ol>
+  <pre id="cmd">curl -fsSL https://ishelar.github.io/beam/receiver.py -o ~/beam_receiver.py && python3 ~/beam_receiver.py</pre>
+  <div class="row"><button id="bCmd">Copy command</button></div>
+  <ol start="2">
+    <li>If macOS asks whether Python may accept incoming connections, choose <b>Allow</b>.</li>
+    <li>A page with a QR code opens on the Mac. Scan it with the phone camera and pick your files.</li>
+    <li>Files land in <b>Downloads › Beam</b> on the Mac. To send the other way, put files in <b>Downloads › Beam › To phone</b> and reload the page on the phone.</li>
+  </ol>
+  <p class="mute" style="font-size:14px;margin:12px 0 0">Needs Python 3, which comes with Apple's command line tools. If Terminal says it isn't installed, macOS will offer to install them. The source is <a href="https://github.com/iShelar/beam/blob/main/receiver.py">receiver.py</a> in this repo. Only Python's standard library is used, and nothing leaves your Wi-Fi. Press Ctrl+C in Terminal to stop it.</p>
 </section>
 
 <p class="mute" style="font-size:13px;text-align:center;margin:0">WebAssembly: <span id="wasmState">loading…</span></p>
@@ -12958,6 +12979,7 @@ $('bSpeed').onclick = async () => {
   probeDone = null; busy = false; $('bSpeed').disabled = false; pump();
 };
 
+$('bCmd').onclick = async () => { try { await navigator.clipboard.writeText($('cmd').textContent); $('bCmd').textContent = 'Copied'; setTimeout(() => $('bCmd').textContent = 'Copy command', 1500); } catch { fail('Copy was blocked. Select the command by hand.'); } };
 if (/iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)) $('iosTip').hidden = false;
 if (!window.RTCPeerConnection) fail('This browser does not support WebRTC. Use Chrome, Safari, Edge or Firefox.');
 const hp = location.hash.match(/p=([A-Za-z0-9]{6})/), ho = location.hash.match(/beam=([\w-]+)/);
