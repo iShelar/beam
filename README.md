@@ -22,8 +22,12 @@ The page only serves files. Pairing and transfer happen in the two browsers.
   camera access, and many routers block those lookups. The phone holds camera permission while
   pairing so the browser shares its real LAN IP. The page shows the route it ended up on
   ("direct over Wi-Fi" or "through the router").
-- **Transfer:** a reliable, ordered RTCDataChannel sends messages of up to 256 KB (whatever the
-  other side accepts), with an 8 MB send buffer. A screen wake lock keeps Android awake.
+- **Transfer over parallel lanes:** one WebRTC connection's speed is capped at about its
+  in-flight window ÷ round-trip time, which gets low on Wi-Fi with a long round trip. After
+  pairing, the joining device opens 5 extra connections, negotiated over the first one (no
+  broker), and file pieces of up to 256 KB go to whichever lane has the least queued. Each
+  piece carries a 12-byte header (file number + byte offset), so the receiver can put them
+  back in order. A screen wake lock keeps the phone awake.
 - **WebAssembly:** `crc32.wat` is compiled to a 237-byte module that's embedded in the page.
   The sender and the receiver each compute CRC-32 over every byte, and the receiver marks the
   file "verified" only when the two values match.

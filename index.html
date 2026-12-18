@@ -12570,7 +12570,7 @@ let W = null;
   } catch (e) { $('wasmState').textContent = 'unavailable, so files will arrive without the integrity check'; }
 })();
 class Crc { constructor(){ this.v = 0; }
-  push(buf){ if(!W) return; const u = new Uint8Array(buf); const mem = new Uint8Array(W.memory.buffer);
+  push(buf){ if(!W) return; const u = buf instanceof Uint8Array ? buf : new Uint8Array(buf); const mem = new Uint8Array(W.memory.buffer);
     for (let o = 0; o < u.length; o += WASM_WIN) { const part = u.subarray(o, o + WASM_WIN); mem.set(part, 1024); this.v = W.update(this.v, 1024, part.length); } }
   get hex(){ return (this.v >>> 0).toString(16).padStart(8, '0'); } }
 
@@ -12590,6 +12590,7 @@ function reset(){
   fail(''); stopScan(); hideQr(); clearTimeout(dog); $('bigcode').hidden = true; $('bigcode').textContent = '';
   if (peer) { peer.destroy(); peer = null; }
   if (pc) { pc.close(); pc = null; } dc = null; mine = remote = null; $('diag').textContent = '';
+  closeLanes(); leader = false; route = '';
 }
 
 /* ---------- camera ----------
@@ -12690,6 +12691,7 @@ async function join(raw){
   reset(); status('Allow camera access…', 'wait');
   await getCam();
   status('Connecting…', 'wait');
+  leader = true;
   peer = new Peer({ ...BROKER, config: ICE });
   peer.on('open', () => attach(peer.connect(peerId(code), { reliable: true, serialization: 'raw' })));
   peer.on('error', brokerError);
@@ -12719,6 +12721,7 @@ $('bOffer').onclick = async () => {
   reset(); status('Allow camera access…', 'wait');
   await getCam();
   status('Preparing…', 'wait');
+  leader = true;
   const p = rawPc(); wire(p.createDataChannel('beam', { ordered: true }));
   await p.setLocalDescription(await p.createOffer()); await gathered(p);
   report('This device', p.localDescription.sdp);
@@ -12782,7 +12785,14 @@ async function startScan(){
 $('bScan').onclick = () => { hideQr(); startScan(); };
 $('bScanReply').onclick = startScan;
 
-/* ---------- data channel + file protocol ---------- */
+/* ---------- data channel + file protocol ----------
+   One WebRTC connection can only have a limited window of data in flight, so its speed is
+   capped at about window ÷ round-trip time. On Wi-Fi with a long round trip that cap is low.
+   So after pairing, the device that joined opens extra connections ("lanes"), negotiated over
+   the first one with no broker involved, and file pieces are spread across all of them.
+   Every binary message starts with a 12-byte header: u32 file number + f64 byte offset. */
+const LANES = 6, LANE_HIGH = 4 * 1024 * 1024, LANE_LOW = 1024 * 1024, HDR = 12;
+let lanes = [], lanePcs = [], leader = false, camTimer = null;
 const rows = {};
 function row(id, dir, name, size){
   const d = document.createElement('div'); d.className = 'f';
@@ -12793,79 +12803,133 @@ function prog(id, done, total, t0, extra){
   const r = rows[id]; if (!r) return; const pct = total ? done / total * 100 : 100;
   r.querySelector('.bar i').style.width = pct + '%';
   const sec = (performance.now() - t0) / 1000;
-  r.querySelector('.meta').innerHTML = extra || `${human(done)} of ${human(total)} · ${sec > .3 ? human(done / sec) + '/s' : '…'}`;
+  r.querySelector('.meta').innerHTML = extra || `${human(done)} of ${human(total)} · ${sec > .3 ? human(done / sec) + '/s' : '…'} · ${openLanes().length} lanes`;
 }
 
 let wake = null;
 async function keepAwake(on){ try { if (on && !wake && navigator.wakeLock) wake = await navigator.wakeLock.request('screen'); else if (!on && wake) { await wake.release(); wake = null; } } catch {} }
 
-let inbox = null, lastPaint = 0, probe = null, probeDone = null;
+const ctl = m => dc && dc.readyState === 'open' && dc.send(JSON.stringify(m));
+const openLanes = () => lanes.filter(l => l.readyState === 'open');
+function addLane(ch){
+  if (lanes.includes(ch)) return;
+  ch.binaryType = 'arraybuffer'; ch.bufferedAmountLowThreshold = LANE_LOW; lanes.push(ch);
+  if (ch !== dc) ch.onmessage = e => onBinary(e.data);
+  ch.addEventListener('close', () => { lanes = lanes.filter(l => l !== ch); });
+  if (openLanes().length >= LANES) releaseCam();
+}
+function closeLanes(){ for (const p of lanePcs) p && p.close(); lanePcs = []; lanes = []; }
+async function startLanes(){
+  for (let i = 1; i < LANES; i++) {
+    try {
+      const p = new RTCPeerConnection(ICE); lanePcs[i] = p;
+      const ch = p.createDataChannel('lane' + i, { ordered: true });
+      ch.onopen = () => addLane(ch);
+      await p.setLocalDescription(await p.createOffer()); await gathered(p);
+      ctl({ type: 'lane-offer', lane: i, sdp: p.localDescription.sdp });
+    } catch {}
+  }
+}
+async function onLaneOffer(m){
+  try {
+    const p = new RTCPeerConnection(ICE); lanePcs[m.lane] = p;
+    p.ondatachannel = e => { const ch = e.channel; if (ch.readyState === 'open') addLane(ch); else ch.onopen = () => addLane(ch); };
+    await p.setRemoteDescription({ type: 'offer', sdp: m.sdp });
+    await p.setLocalDescription(await p.createAnswer()); await gathered(p);
+    ctl({ type: 'lane-answer', lane: m.lane, sdp: p.localDescription.sdp });
+  } catch {}
+}
+
+let files = {}, lastPaint = 0, probe = null, probeDone = null;
 function opened(){
-  status('Connected', 'on'); stopScan(); hideQr(); releaseCam(); clearTimeout(dog); fail('');
+  status('Connected', 'on'); stopScan(); hideQr(); clearTimeout(dog); fail('');
   $('pairNote').textContent = 'Paired. Keep both pages open while files transfer.';
   $('bSpeed').disabled = false;
+  addLane(dc);
+  if (leader) startLanes();
+  clearTimeout(camTimer); camTimer = setTimeout(releaseCam, 15000);   // hold the camera while lanes connect
   pump();
 }
+function onControl(m){
+  if (m.type === 'lane-offer') return onLaneOffer(m);
+  if (m.type === 'lane-answer') { const p = lanePcs[m.lane]; if (p) p.setRemoteDescription({ type: 'answer', sdp: m.sdp }).catch(() => {}); return; }
+  if (m.type === 'probe') { probe = { got: 0, total: m.total, t0: performance.now() }; return; }
+  if (m.type === 'probe-result') { probeDone && probeDone(m); return; }
+  if (m.type === 'meta') { files[m.no] = { ...m, parts: [], pending: new Map(), next: 0, got: 0, crc: new Crc(), t0: performance.now(), end: null }; row(m.id, 'in', m.name, m.size); keepAwake(true); if (!m.size) files[m.no].next = 0; return; }
+  if (m.type === 'end' && files[m.no]) { files[m.no].end = m; finish(files[m.no]); }
+}
+function onBinary(buf){
+  const v = new DataView(buf), no = v.getUint32(0), off = v.getFloat64(4), body = new Uint8Array(buf, HDR);
+  if (no === 0) {
+    if (probe) { probe.got += body.byteLength; if (probe.got >= probe.total) { ctl({ type: 'probe-result', bytes: probe.got, ms: performance.now() - probe.t0 }); probe = null; } }
+    return;
+  }
+  const f = files[no]; if (!f) return;
+  f.got += body.byteLength; f.pending.set(off, body);
+  while (f.pending.has(f.next)) {   // put pieces back in order; CRC runs in order too
+    const b = f.pending.get(f.next); f.pending.delete(f.next); f.parts.push(b); f.crc.push(b); f.next += b.byteLength;
+  }
+  const now = performance.now(); if (now - lastPaint > 200) { lastPaint = now; prog(f.id, f.got, f.size, f.t0); }
+  finish(f);
+}
+function finish(f){
+  if (!f.end || f.next < f.size || f.done) return;
+  f.done = true; delete files[f.no]; if (!Object.keys(files).length) keepAwake(false);
+  const m = f.end, good = !W || !m.crc || f.crc.hex === m.crc;
+  const url = URL.createObjectURL(new Blob(f.parts, { type: f.mime || 'application/octet-stream' }));
+  const r = rows[f.id]; r.classList.add('done');
+  r.querySelector('.act').innerHTML = `<a class="btn" href="${url}" download="${esc(f.name)}">Save</a>`;
+  const sec = (performance.now() - f.t0) / 1000;
+  prog(f.id, f.size, f.size, f.t0, `${human(f.size)} in ${sec.toFixed(1)} s (${human(f.size / Math.max(sec, .001))}/s) · ` + (W && m.crc ? (good ? `<span class="ok">verified, CRC-32 ${f.crc.hex}</span>` : `<span class="bad">checksum mismatch: send it again</span>`) : 'received'));
+}
 function wire(ch){
-  dc = ch; dc.binaryType = 'arraybuffer'; dc.bufferedAmountLowThreshold = LOW;
+  dc = ch; dc.binaryType = 'arraybuffer'; dc.bufferedAmountLowThreshold = LANE_LOW;
   dc.onopen = opened;
-  dc.onclose = () => { status('Disconnected'); $('bSpeed').disabled = true; };
-  dc.onmessage = e => {
-    if (typeof e.data === 'string') {
-      const m = JSON.parse(e.data);
-      if (m.type === 'probe') { probe = { got: 0, t0: performance.now() }; return; }
-      if (m.type === 'probe-end') { const ms = performance.now() - probe.t0; dc.send(JSON.stringify({ type: 'probe-result', bytes: probe.got, ms })); probe = null; return; }
-      if (m.type === 'probe-result') { probeDone && probeDone(m); return; }
-      if (m.type === 'meta') { inbox = { ...m, parts: [], got: 0, crc: new Crc(), t0: performance.now() }; row(m.id, 'in', m.name, m.size); keepAwake(true); }
-      else if (m.type === 'end' && inbox) {
-        const f = inbox; inbox = null; keepAwake(false);
-        const good = !W || !m.crc || f.crc.hex === m.crc;
-        const url = URL.createObjectURL(new Blob(f.parts, { type: f.mime || 'application/octet-stream' }));
-        const r = rows[f.id]; r.classList.add('done');
-        r.querySelector('.act').innerHTML = `<a class="btn" href="${url}" download="${esc(f.name)}">Save</a>`;
-        prog(f.id, f.size, f.size, f.t0, `${human(f.size)} in ${((performance.now() - f.t0) / 1000).toFixed(1)} s · ` + (W && m.crc ? (good ? `<span class="ok">verified, CRC-32 ${f.crc.hex}</span>` : `<span class="bad">checksum mismatch: send it again</span>`) : 'received'));
-      }
-    } else if (probe) { probe.got += e.data.byteLength;
-    } else if (inbox) {
-      inbox.parts.push(e.data); inbox.got += e.data.byteLength; inbox.crc.push(e.data);
-      const now = performance.now(); if (now - lastPaint > 200) { lastPaint = now; prog(inbox.id, inbox.got, inbox.size, inbox.t0); }
-    }
-  };
+  dc.onclose = () => { status('Disconnected'); $('bSpeed').disabled = true; closeLanes(); };
+  dc.onmessage = e => typeof e.data === 'string' ? onControl(JSON.parse(e.data)) : onBinary(e.data);
   if (dc.readyState === 'open') opened();
 }
 
-const queue = []; let busy = false;
+/* ---------- sending: pieces go to whichever lane has the least queued ---------- */
+const maxMsg = () => Math.max(16384, Math.min(256 * 1024, pc?.sctp?.maxMessageSize || 65536));
+function emptiest(){ let best = null; for (const l of openLanes()) if (!best || l.bufferedAmount < best.bufferedAmount) best = l; return best; }
+const anyDrained = () => Promise.race(openLanes().map(l => new Promise(r => l.addEventListener('bufferedamountlow', r, { once: true }))).concat(new Promise(r => setTimeout(r, 1000))));
+async function sendPiece(no, off, data){
+  const msg = new Uint8Array(HDR + data.byteLength), v = new DataView(msg.buffer);
+  v.setUint32(0, no); v.setFloat64(4, off); msg.set(data, HDR);
+  let l = emptiest();
+  while (!l || l.bufferedAmount > LANE_HIGH) { if (!dc || dc.readyState !== 'open') throw new Error('connection closed'); await anyDrained(); l = emptiest(); }
+  l.send(msg);
+}
+const allSent = async () => { while (openLanes().some(l => l.bufferedAmount > 0)) await new Promise(r => setTimeout(r, 50)); };
+
+const queue = []; let busy = false, fileNo = 0;
 function enqueue(files){
   for (const f of files) { const id = Math.random().toString(36).slice(2); queue.push({ id, f }); row(id, 'out', f.name, f.size); rows[id].querySelector('.meta').textContent = human(f.size) + ' · queued'; }
   if (!dc || dc.readyState !== 'open') fail('Files are queued. They will send as soon as the devices are paired.');
   pump();
 }
-const drained = () => new Promise(r => { if (dc.bufferedAmount <= LOW) return r(); dc.addEventListener('bufferedamountlow', r, { once: true }); });
 async function pump(){
   if (busy || !dc || dc.readyState !== 'open') return; busy = true; keepAwake(true);
-  // Bigger messages mean fewer round trips. Use what the other side accepts, up to 256 KB.
-  const max = Math.max(16384, Math.min(256 * 1024, pc?.sctp?.maxMessageSize || 65536));
   try {
     while (queue.length) {
-      const { id, f } = queue.shift(), crc = new Crc(), t0 = performance.now();
-      dc.send(JSON.stringify({ type: 'meta', id, name: f.name, size: f.size, mime: f.type }));
+      const { id, f } = queue.shift(), no = ++fileNo, crc = new Crc(), t0 = performance.now(), max = maxMsg() - HDR;
+      ctl({ type: 'meta', no, id, name: f.name, size: f.size, mime: f.type });
       let off = 0, painted = 0;
       const BLOCK = 8 * 1024 * 1024, read = at => at < f.size ? f.slice(at, at + BLOCK).arrayBuffer() : null;
       let next = read(0);
       while (off < f.size) {
-        const block = await next;
+        const block = new Uint8Array(await next);
         next = read(off + block.byteLength);   // read the next block while this one sends
-        for (let o = 0; o < block.byteLength; o += max) {
-          const piece = block.slice(o, o + max); crc.push(piece);
-          if (dc.bufferedAmount > HIGH) await drained();
-          dc.send(piece);
-        }
+        crc.push(block);
+        for (let o = 0; o < block.byteLength; o += max) await sendPiece(no, off + o, block.subarray(o, o + max));
         off += block.byteLength;
         const now = performance.now(); if (now - painted > 200) { painted = now; prog(id, off, f.size, t0); }
       }
-      await drained();
-      dc.send(JSON.stringify({ type: 'end', id, crc: W ? crc.hex : null }));
-      rows[id].classList.add('done'); prog(id, f.size, f.size, t0, `${human(f.size)} · <span class="ok">sent</span>` + (W ? ` · CRC-32 ${crc.hex}` : ''));
+      ctl({ type: 'end', no, crc: W ? crc.hex : null });
+      await allSent();
+      const sec = (performance.now() - t0) / 1000;
+      rows[id].classList.add('done'); prog(id, f.size, f.size, t0, `${human(f.size)} · <span class="ok">sent</span> in ${sec.toFixed(1)} s` + (W ? ` · CRC-32 ${crc.hex}` : ''));
     }
   } catch (e) { fail('Sending stopped: ' + e.message); }
   busy = false; keepAwake(false);
@@ -12880,18 +12944,16 @@ drop.ondrop = e => { e.preventDefault(); drop.classList.remove('over'); enqueue(
 $('bSpeed').onclick = async () => {
   if (!dc || dc.readyState !== 'open' || busy) return;
   busy = true; $('bSpeed').disabled = true; $('speedOut').textContent = 'Testing…';
-  const max = Math.max(16384, Math.min(256 * 1024, pc?.sctp?.maxMessageSize || 65536));
+  const max = maxMsg() - HDR, total = 32 * 1024 * 1024;
   const piece = new Uint8Array(max); crypto.getRandomValues(piece.subarray(0, 65536));
-  const total = 32 * 1024 * 1024;
   try {
+    await findRoute(); const idle = route;
     const result = new Promise(r => probeDone = r);
-    dc.send(JSON.stringify({ type: 'probe' }));
-    for (let sent = 0; sent < total; sent += max) { if (dc.bufferedAmount > HIGH) await drained(); dc.send(piece); }
-    await drained(); dc.send(JSON.stringify({ type: 'probe-end' }));
+    ctl({ type: 'probe', total });
+    for (let sent = 0; sent < total; sent += max) await sendPiece(0, sent, piece.subarray(0, Math.min(max, total - sent)));
     const m = await Promise.race([result, new Promise((_, no) => setTimeout(() => no(new Error('no answer')), 120000))]);
     const rate = m.bytes / (m.ms / 1000);
-    await findRoute();
-    $('speedOut').innerHTML = `<b>${human(rate)}/s</b> raw link speed · ${esc(route || 'route unknown')} · ${max / 1024} KB messages`;
+    $('speedOut').innerHTML = `<b>${human(rate)}/s</b> over ${openLanes().length} lanes · ${esc(idle || 'route unknown')} (measured before the test)`;
   } catch (e) { $('speedOut').textContent = 'Speed test failed: ' + e.message; }
   probeDone = null; busy = false; $('bSpeed').disabled = false; pump();
 };
